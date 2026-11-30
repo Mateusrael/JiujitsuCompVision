@@ -43,10 +43,11 @@ def build_parser():
                         help="Pretrained image backbone weights (default); --no-pretrained permits offline smoke")
     image_training = parser.add_mutually_exclusive_group()
     image_training.add_argument("--image-training", choices=IMAGE_TRAINING_MODES,
-                                help="Both image models: head (default) or input-head; "
-                                     "ResNet also supports layer4 plus head or full")
+                                help="Both image models: head (default), input-head, or full; "
+                                     "ResNet also supports layer4 plus head; "
+                                     "DINOv3 last-block trains its final block, output norm and head")
     image_training.add_argument("--fine-tune", action=argparse.BooleanOptionalAction, default=None,
-                                help="Legacy ResNet alias: --fine-tune selects full training; --no-fine-tune selects head")
+                                help="Image-model alias: --fine-tune selects full training; --no-fine-tune selects head")
     parser.add_argument("--swap-athletes", action=argparse.BooleanOptionalAction, default=None,
                         help="Randomly swap pose slots during training (default: enabled for 10 classes)")
     parser.add_argument("--pose-joint-noise", type=float,

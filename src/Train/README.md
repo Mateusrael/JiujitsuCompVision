@@ -80,11 +80,16 @@ mode when the explicit `image_training` field is absent.
 DINOv3 runs (`image-dinov3`) use the official pretrained ViT-B/16. The default
 `head` mode freezes all backbone weights and trains a new 768-to-10 linear head
 (7,690 parameters). `input-head` also trains the patch projection, for 598,282
-trainable parameters. All transformer blocks and special tokens remain frozen.
-The backbone stays in evaluation mode in both scopes. Input-head training
-retains autograd through the frozen blocks to update the input projection;
-this needs more memory and computation than head-only training. `layer4`,
-`full`, and `--fine-tune` are rejected. It shares the ResNet image loader, letterboxing,
+trainable parameters. Transformer blocks and special tokens remain frozen in
+these two scopes. `last-block` trains the final transformer block, final LayerNorm,
+and classifier (7,097,866 parameters). `full` makes the entire model trainable
+(85,668,106 parameters); `--fine-tune` is an alias for this mode.
+The backbone stays in evaluation mode in all four scopes to disable positional
+augmentation, while autograd updates the selected parameters. Input-head training
+propagates gradients through the frozen blocks to the input projection. Full
+fine-tuning retains activations throughout the backbone and needs more optimizer
+memory than partial fine-tuning. The ResNet-specific `layer4` mode is rejected.
+It shares the ResNet image loader, letterboxing,
 normalization, sample population and augmentation. This preprocessing preserves
 the complete frame and deliberately differs from the official processor's direct resize.
 

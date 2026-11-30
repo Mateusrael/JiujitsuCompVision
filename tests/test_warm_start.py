@@ -54,13 +54,18 @@ class ImageWarmStartTests(unittest.TestCase):
                 self.config = config
                 self.projection = torch.nn.Linear(3, config.hidden_size)
                 self.middle_scale = torch.nn.Parameter(torch.ones(config.hidden_size))
+                self.layer = torch.nn.ModuleList([torch.nn.LayerNorm(config.hidden_size)
+                                                  for _ in range(2)])
+                self.norm = torch.nn.LayerNorm(config.hidden_size)
 
             def get_input_embeddings(self):
                 return self.projection
 
             def forward(self, pixel_values):
                 features = self.projection(pixel_values.mean(dim=(-2, -1)))
-                return SimpleNamespace(pooler_output=features.tanh() * self.middle_scale)
+                for layer in self.layer:
+                    features = layer(features)
+                return SimpleNamespace(pooler_output=self.norm(features).tanh() * self.middle_scale)
 
             @classmethod
             def from_pretrained(cls, *args, **kwargs):
@@ -163,6 +168,65 @@ class ImageWarmStartTests(unittest.TestCase):
         self.assertEqual(saved["config"]["seed"], 91)
         self.assertEqual(saved["optimizer_state"]["param_groups"][0]["lr"], 0.00003)
         self.assertEqual(saved["optimizer_state"]["param_groups"][0]["weight_decay"], 0.002)
+
+    def test_dino_head_to_last_block_copies_weights_then_resumes_and_evaluates(self):
+        self._check_dino_head_to_backbone_stage("last-block")
+
+    def test_dino_head_to_full_copies_weights_then_resumes_and_evaluates(self):
+        self._check_dino_head_to_backbone_stage("full")
+
+    def _check_dino_head_to_backbone_stage(self, mode):
+        from src.Eval.evaluate import evaluate
+        from src.Scripts.evaluate import build_parser as evaluation_parser
+        checkpoint = self.make_source("image-dinov3").with_name("best.pt")
+        source_digest = sha256_file(checkpoint)
+        source = self.load_checkpoint(checkpoint)
+        run = self.root / f"dino-{mode}"
+        train_epoch = self.engine.train_epoch
+
+        def trainable(name):
+            return mode == "full" or name.startswith(("backbone.layer.1.", "backbone.norm.", "classifier."))
+
+        def inspect_initialization(model, loader, optimizer, device, **options):
+            self.assertFalse(optimizer.state)
+            for name, value in model.state_dict().items():
+                self.assertTrue(self.torch.equal(value, source["model_state"][name]), name)
+            for name, parameter in model.named_parameters():
+                self.assertEqual(parameter.requires_grad, trainable(name), name)
+            return train_epoch(model, loader, optimizer, device, **options)
+
+        with patch.object(self.engine, "train_epoch", side_effect=inspect_initialization):
+            self.engine.train(self.warm_args(checkpoint, run.name, "--image-training", mode,
+                                            "--lr", "0.00001", "--dropout", "0.3"))
+        last = run / "checkpoints" / "last.pt"
+        first = self.load_checkpoint(last)
+        self.assertEqual(first["epoch"], 1)
+        self.assertEqual(first["config"]["image_training"], mode)
+        self.assertEqual(first["config"]["initialized_from"]["checkpoint_sha256"], source_digest)
+        self.engine.train(build_parser().parse_args(["--resume", str(last), "--epochs", "2"]))
+        resumed = self.load_checkpoint(last)
+        self.assertEqual(resumed["config"]["model_config"]["image_training"], mode)
+        for name, value in first["model_state"].items():
+            if not trainable(name):
+                self.assertTrue(self.torch.equal(value, resumed["model_state"][name]), name)
+        self.assertFalse(self.torch.equal(first["model_state"]["backbone.layer.1.weight"],
+                                         resumed["model_state"]["backbone.layer.1.weight"]))
+        if mode == "full":
+            self.assertFalse(self.torch.equal(first["model_state"]["backbone.projection.weight"],
+                                             resumed["model_state"]["backbone.projection.weight"]))
+            self.assertFalse(self.torch.equal(first["model_state"]["backbone.layer.0.weight"],
+                                             resumed["model_state"]["backbone.layer.0.weight"]))
+        continuous = self.root / f"dino-{mode}-continuous"
+        self.engine.train(self.warm_args(checkpoint, continuous.name, "--image-training", mode,
+                                        "--lr", "0.00001", "--dropout", "0.3", "--epochs", "2"))
+        uninterrupted = self.load_checkpoint(continuous / "checkpoints" / "last.pt")
+        for name, value in resumed["model_state"].items():
+            self.assertTrue(self.torch.equal(value, uninterrupted["model_state"][name]), name)
+        result = evaluate(evaluation_parser().parse_args([
+            "--checkpoint", str(last), "--device", "cpu", "--no-progress"]))
+        self.assertEqual(result["metrics"]["samples"], 10)
+        self.assertEqual(result["model_config"], first["config"]["model_config"])
+        self.assertEqual(sha256_file(checkpoint), source_digest)
 
     def test_source_replacement_during_load_keeps_weights_epoch_and_digest_consistent(self):
         checkpoint = self.make_source()

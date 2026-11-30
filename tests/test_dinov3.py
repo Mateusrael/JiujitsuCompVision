@@ -32,11 +32,21 @@ class DINOv3ConfigurationTests(unittest.TestCase):
                 self.assertTrue(settings["pretrained"])
         self.assertFalse(self.settings("--no-pretrained")["pretrained"])
 
-    def test_backbone_training_modes_and_attention_options_are_rejected(self):
-        for flags in (("--fine-tune",), ("--image-training", "full"),
-                      ("--image-training", "layer4"), ("--attention-dropout", "0.1")):
+    def test_resnet_training_mode_and_attention_options_are_rejected(self):
+        for flags in (("--image-training", "layer4"), ("--attention-dropout", "0.1")):
             with self.subTest(flags=flags), self.assertRaises(ValueError):
                 self.settings(*flags)
+
+    def test_full_mode_and_alias_train_backbone_and_stay_fixed_on_resume(self):
+        for flags in (("--image-training", "full"), ("--fine-tune",)):
+            with self.subTest(flags=flags):
+                previous = self.settings(*flags)
+                self.assertEqual(previous["image_training"], "full")
+                self.assertTrue(previous["fine_tune"])
+                self.assertEqual(self.settings("--epochs", "8", previous=previous)["image_training"], "full")
+                for mode in ("head", "input-head", "last-block"):
+                    with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "Cannot change"):
+                        self.settings("--image-training", mode, previous=previous)
 
     def test_input_head_mode_is_explicit_and_cannot_change_on_resume(self):
         previous = self.settings("--image-training", "input-head", "--dropout", "0.2")
@@ -51,6 +61,19 @@ class DINOv3ConfigurationTests(unittest.TestCase):
                       ("--image-training", "full"), ("--image-training", "layer4")):
             with self.subTest(flags=flags), self.assertRaises(ValueError):
                 self.settings(*flags, previous=previous)
+
+    def test_last_block_mode_is_explicit_and_fixed_on_resume(self):
+        previous = self.settings("--image-training", "last-block", "--dropout", "0.3")
+        self.assertEqual(previous["image_training"], "last-block")
+        self.assertTrue(previous["fine_tune"])
+        resumed = self.settings("--epochs", "8", previous=previous)
+        self.assertEqual(resumed["image_training"], "last-block")
+        self.assertEqual(resumed["dropout"], 0.3)
+        for mode in ("head", "input-head", "layer4", "full"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "Cannot change"):
+                self.settings("--image-training", mode, previous=previous)
+        with self.assertRaisesRegex(ValueError, "Cannot change"):
+            self.settings("--image-training", "last-block", previous=self.settings())
 
     def test_resume_preserves_head_settings_and_rejects_training_changes(self):
         previous = self.settings("--dropout", "0.2", "--horizontal-flip-prob", "0.5")
@@ -110,7 +133,7 @@ class DINOv3ModelTests(unittest.TestCase):
 
         return TinyBackbone
 
-    def test_architecture_is_explicit_base_config_and_rejects_backbone_training(self):
+    def test_architecture_is_explicit_base_config_and_rejects_resnet_scope(self):
         from src.Modules.dinov3_config import DINOV3_BACKBONE_CONFIG, DINOV3_WEIGHTS_ID
         config = self.architecture_config("image-dinov3", dropout=0.2)
         self.assertEqual(config["backbone_config"], DINOV3_BACKBONE_CONFIG)
@@ -121,10 +144,10 @@ class DINOv3ModelTests(unittest.TestCase):
         self.assertEqual(config["image_size"], 224)
         self.assertEqual(config["image_preprocessing"], "letterbox_imagenet_v1")
         self.assertEqual(config["dropout"], 0.2)
-        for options in ({"fine_tune": True}, {"image_training": "layer4"},
-                        {"image_training": "full"}):
-            with self.subTest(options=options), self.assertRaises(ValueError):
-                self.architecture_config("image-dinov3", **options)
+        with self.assertRaises(ValueError):
+            self.architecture_config("image-dinov3", image_training="layer4")
+        full = self.architecture_config("image-dinov3", image_training="full")
+        self.assertEqual(full, self.architecture_config("image-dinov3", fine_tune=True))
         for change in ("fine_tune", "image_training", "weights_id", "backbone_config"):
             bad = copy.deepcopy(config)
             if change == "fine_tune":
@@ -254,6 +277,141 @@ class DINOv3ModelTests(unittest.TestCase):
         self.assertEqual([name for name, p in model.named_parameters() if p.requires_grad],
                          [name for name, p in restored.named_parameters() if p.requires_grad])
 
+    def test_last_block_actual_model_updates_only_final_block_norm_and_classifier(self):
+        torch = self.torch
+        config = self.architecture_config("image-dinov3", image_training="last-block", dropout=0.3)
+        with patch.object(self.Backbone, "from_pretrained",
+                          side_effect=AssertionError("Unexpected download")) as remote:
+            model = self.build_model(config, pretrained=False)
+        remote.assert_not_called()
+        self.assertEqual(len(model.backbone.layer), 12)
+        trainable_prefixes = ("backbone.layer.11.", "backbone.norm.", "classifier.")
+        for name, parameter in model.named_parameters():
+            self.assertEqual(parameter.requires_grad, name.startswith(trainable_prefixes), name)
+        for _ in range(2):
+            model.eval()
+            self.assertTrue(all(not module.training for module in model.modules()))
+            model.train()
+            self.assertTrue(model.dropout.training)
+            self.assertTrue(model.classifier.training)
+            self.assertTrue(all(not module.training for module in model.backbone.modules()))
+
+        before = {name: value.clone() for name, value in model.state_dict().items()}
+        optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=1e-4)
+        prefix_requires_grad = []
+        hook = model.backbone.layer[-2].register_forward_hook(
+            lambda module, inputs, output: prefix_requires_grad.append(output.requires_grad))
+        try:
+            logits = model(torch.randn(2, 3, 32, 32))
+        finally:
+            hook.remove()
+        self.assertEqual(prefix_requires_grad, [False])
+        torch.nn.functional.cross_entropy(logits, torch.tensor([0, 9])).backward()
+        for name, parameter in model.named_parameters():
+            if parameter.requires_grad:
+                self.assertIsNotNone(parameter.grad, name)
+                self.assertTrue(torch.isfinite(parameter.grad).all(), name)
+                self.assertGreater(parameter.grad.abs().sum().item(), 0, name)
+            else:
+                self.assertIsNone(parameter.grad, name)
+        optimizer.step()
+        for name, value in model.state_dict().items():
+            if name.startswith(trainable_prefixes):
+                self.assertFalse(torch.equal(value, before[name]), name)
+            else:
+                self.assertTrue(torch.equal(value, before[name]), name)
+
+        model.eval()
+        with patch.object(self.Backbone, "from_pretrained",
+                          side_effect=AssertionError("Checkpoint restoration must be offline")) as remote:
+            restored = self.build_model(json.loads(json.dumps(config)), pretrained=False).eval()
+            restored.load_state_dict(model.state_dict(), strict=True)
+            pixels = torch.randn(1, 3, 32, 32)
+            with torch.inference_mode():
+                torch.testing.assert_close(model(pixels), restored(pixels), rtol=0, atol=0)
+        remote.assert_not_called()
+        self.assertEqual(restored.image_training, "last-block")
+        self.assertEqual([name for name, p in model.named_parameters() if p.requires_grad],
+                         [name for name, p in restored.named_parameters() if p.requires_grad])
+
+    def test_last_block_whole_model_compile_reaches_selected_parameters(self):
+        self._check_whole_model_compile_gradients("last-block")
+
+    def test_full_whole_model_compile_reaches_early_and_late_parameters(self):
+        self._check_whole_model_compile_gradients("full")
+
+    def _check_whole_model_compile_gradients(self, mode):
+        torch = self.torch
+        model = self.Classifier(pretrained=False, dropout=0.2, image_training=mode)
+        compiled = torch.compile(model, backend="eager")
+        inputs = torch.randn(1, 3, 32, 32)
+        compiled.train()
+        torch.nn.functional.cross_entropy(compiled(inputs), torch.tensor([3])).backward()
+        self.assertFalse(model.backbone.training)
+        for name, parameter in model.named_parameters():
+            if (mode == "full" and not name.endswith("mask_token")
+                    or name.startswith(("backbone.layer.11.", "backbone.norm.", "classifier."))):
+                self.assertIsNotNone(parameter.grad, name)
+                self.assertTrue(torch.isfinite(parameter.grad).all(), name)
+            elif mode != "full":
+                self.assertIsNone(parameter.grad, name)
+        compiled.eval()
+        with torch.inference_mode():
+            torch.testing.assert_close(compiled(inputs), model(inputs), rtol=0, atol=0)
+
+    def test_full_actual_model_updates_patch_early_and_final_blocks_and_restores_offline(self):
+        torch = self.torch
+        config = self.architecture_config("image-dinov3", image_training="full", dropout=0.2)
+        with patch.object(self.Backbone, "from_pretrained",
+                          side_effect=AssertionError("Unexpected download")) as remote:
+            model = self.build_model(config, pretrained=False)
+        remote.assert_not_called()
+        self.assertTrue(all(p.requires_grad for p in model.parameters()))
+        self.assertEqual(sum(p.numel() for p in model.parameters()), 85668106)
+        for _ in range(2):
+            model.eval()
+            self.assertTrue(all(not module.training for module in model.modules()))
+            model.train()
+            self.assertTrue(model.dropout.training)
+            self.assertTrue(model.classifier.training)
+            self.assertTrue(all(not module.training for module in model.backbone.modules()))
+        representatives = {
+            "patch": model.backbone.get_input_embeddings().weight,
+            "first block": next(model.backbone.layer[0].parameters()),
+            "last block": next(model.backbone.layer[-1].parameters()),
+            "output norm": model.backbone.norm.weight,
+            "classifier": model.classifier.weight,
+        }
+        before = {name: parameter.detach().clone() for name, parameter in representatives.items()}
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5)
+        logits = model(torch.randn(2, 3, 32, 32))
+        torch.nn.functional.cross_entropy(logits, torch.tensor([0, 9])).backward()
+        for name, parameter in model.named_parameters():
+            # Ordinary classification supplies no masked patches. The mask
+            # token can be absent from the graph or receive only zero gradients.
+            if not name.endswith("mask_token"):
+                self.assertIsNotNone(parameter.grad, name)
+            if parameter.grad is not None:
+                self.assertTrue(torch.isfinite(parameter.grad).all(), name)
+        for name, parameter in representatives.items():
+            self.assertGreater(parameter.grad.abs().sum().item(), 0, name)
+        optimizer.step()
+        for name, parameter in representatives.items():
+            self.assertFalse(torch.equal(parameter, before[name]), name)
+        del optimizer
+        model.zero_grad(set_to_none=True)
+        model.eval()
+        with patch.object(self.Backbone, "from_pretrained",
+                          side_effect=AssertionError("Checkpoint restoration must be offline")) as remote:
+            restored = self.build_model(json.loads(json.dumps(config)), pretrained=False).eval()
+            restored.load_state_dict(model.state_dict(), strict=True)
+            pixels = torch.randn(1, 3, 32, 32)
+            with torch.inference_mode():
+                torch.testing.assert_close(model(pixels), restored(pixels), rtol=0, atol=0)
+        remote.assert_not_called()
+        self.assertEqual(restored.image_training, "full")
+        self.assertTrue(all(p.requires_grad for p in restored.parameters()))
+
     def test_head_dropout_stays_active_while_backbone_stays_in_eval(self):
         torch = self.torch
         with patch("src.Modules.dinov3._transformers_classes",
@@ -362,7 +520,7 @@ class DINOv3ModelTests(unittest.TestCase):
             torch.testing.assert_close(compiled(inputs), model(inputs), rtol=0, atol=0)
 
     def test_constructor_rejects_unsupported_training_modes_before_loading(self):
-        for mode in ("layer4", "full", "input", None, True):
+        for mode in ("layer4", "input", None, True):
             with self.subTest(mode=mode), patch(
                     "src.Modules.dinov3._transformers_classes",
                     side_effect=AssertionError("Invalid settings must not load weights")):

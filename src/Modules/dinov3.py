@@ -1,4 +1,4 @@
-"""DINOv3 ViT-B/16 with head-only or input-projection-and-head training."""
+"""DINOv3 ViT-B/16 with head, partial-backbone, or full fine-tuning."""
 
 import math
 from numbers import Real
@@ -9,6 +9,7 @@ from torch import nn
 from src.Modules.dinov3_config import (
     DINOV3_BACKBONE_CONFIG, DINOV3_TRANSFORMERS_VERSION, DINOV3_WEIGHTS_ID,
 )
+from src.Modules.image_training import DINOV3_TRAINING_MODES
 
 
 def _transformers_classes():
@@ -49,8 +50,8 @@ class FrozenDINOv3Classifier(nn.Module):
             raise ValueError("dropout must be a finite number in [0, 1)")
         if not isinstance(pretrained, bool):
             raise ValueError("pretrained must be a boolean")
-        if image_training not in ("head", "input-head"):
-            raise ValueError("DINOv3 image_training must be head or input-head")
+        if image_training not in DINOV3_TRAINING_MODES:
+            raise ValueError(f"DINOv3 image_training must be one of {DINOV3_TRAINING_MODES}")
         self.image_training = image_training
         config_class, model_class = _transformers_classes()
         if pretrained:
@@ -70,11 +71,17 @@ class FrozenDINOv3Classifier(nn.Module):
             # Full project checkpoints include all backbone weights.
             # This path also supports random-weight smoke tests without network.
             self.backbone = model_class(config_class(**DINOV3_BACKBONE_CONFIG))
-        self.backbone.requires_grad_(False)
+        self.backbone.requires_grad_(self.image_training == "full")
         if self.image_training == "input-head":
             # The patch projection is the input layer. Keep the CLS, register,
             # and mask tokens frozen along with every transformer block.
             self.backbone.get_input_embeddings().requires_grad_(True)
+        elif self.image_training == "last-block":
+            # Transformers 4.57.1 exposes the twelve ViT blocks as `layer`.
+            # Adapt the final block and output normalization; keep the patch
+            # projection, special tokens, and preceding eleven blocks frozen.
+            self.backbone.layer[-1].requires_grad_(True)
+            self.backbone.norm.requires_grad_(True)
         self.dropout = nn.Dropout(float(dropout))
         self.classifier = nn.Linear(DINOV3_BACKBONE_CONFIG["hidden_size"], num_classes)
         self.train(self.training)
@@ -92,7 +99,8 @@ class FrozenDINOv3Classifier(nn.Module):
             with torch.no_grad():
                 features = self.backbone(pixel_values=images).pooler_output
         else:
-            # Frozen middle weights still need to propagate gradients back to
-            # the trainable input projection. Respect any outer inference mode.
+            # Autograd reaches the selected backbone parameters. In last-block
+            # mode, ordinary image inputs leave the frozen prefix graph-free.
+            # Respect any outer inference mode.
             features = self.backbone(pixel_values=images).pooler_output
         return self.classifier(self.dropout(features))

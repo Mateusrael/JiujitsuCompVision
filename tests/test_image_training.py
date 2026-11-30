@@ -44,6 +44,10 @@ class ImageTrainingConfigurationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "image"):
                     resolve_settings(args)
 
+    def test_resnet_rejects_dino_only_last_block_mode(self):
+        with self.assertRaisesRegex(ValueError, "supports only"):
+            self.settings("--image-training", "last-block")
+
     def test_resume_preserves_mode_and_rejects_changes_including_aliases(self):
         for mode in ("head", "input-head", "layer4", "full"):
             previous = self.settings("--image-training", mode)
@@ -204,6 +208,10 @@ class ImageTrainingModelTests(unittest.TestCase):
         config["fine_tune"] = False
         with self.assertRaises(ValueError):
             self.build_model(config, pretrained=False)
+        with self.assertRaisesRegex(ValueError, "ResNet image_training"):
+            self.architecture_config("image", image_training="last-block")
+        with self.assertRaisesRegex(ValueError, "ResNet image_training"):
+            self.ImageClassifier(pretrained=False, image_training="last-block")
 
     def test_whole_model_compile_preserves_partial_training_and_eval_modes(self):
         from unittest.mock import patch

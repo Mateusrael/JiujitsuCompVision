@@ -5,7 +5,9 @@ from pathlib import Path
 
 from src.Modules.registry import IMAGE_MODEL_NAMES, POSE_MODEL_NAMES
 from src.Modules.execution import validate_compile_settings
-from src.Modules.image_training import resolve_image_training
+from src.Modules.image_training import (
+    DINOV3_TRAINING_MODES, RESNET_TRAINING_MODES, resolve_image_training,
+)
 
 
 DEFAULTS = {"epochs": 20, "batch_size": 128, "lr": 0.001, "weight_decay": 0.0001,
@@ -58,7 +60,7 @@ def resolve_settings(args, previous=None):
             or not math.isfinite(weight_decay) or weight_decay < 0):
         raise ValueError("--weight-decay must be finite and nonnegative")
     if args.model in POSE_MODEL_NAMES and resolved["fine_tune"]:
-        raise ValueError("--fine-tune applies only to the image (ResNet) model")
+        raise ValueError("--fine-tune applies only to image models")
     requested_mode = getattr(args, "image_training", None)
     if args.model not in IMAGE_MODEL_NAMES and requested_mode is not None:
         raise ValueError("--image-training applies only to image models")
@@ -71,8 +73,10 @@ def resolve_settings(args, previous=None):
                 resolve_image_training(requested_mode, requested_fine_tune))
         if previous is not None and mode != saved_mode:
             raise ValueError("Cannot change --image-training when resuming")
-        if args.model == "image-dinov3" and mode not in ("head", "input-head"):
-            raise ValueError("image-dinov3 supports only head or input-head training")
+        supported_modes = (DINOV3_TRAINING_MODES if args.model == "image-dinov3"
+                           else RESNET_TRAINING_MODES)
+        if mode not in supported_modes:
+            raise ValueError(f"{args.model} supports only {supported_modes} training")
         resolved["image_training"] = mode
         resolved["fine_tune"] = mode != "head"
     for name, default in ATTENTION_DEFAULTS.items():

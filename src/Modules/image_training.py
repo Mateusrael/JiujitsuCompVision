@@ -1,6 +1,8 @@
 """Image training modes, shared by CLI and model construction without importing Torch."""
 
-IMAGE_TRAINING_MODES = ("head", "input-head", "layer4", "full")
+RESNET_TRAINING_MODES = ("head", "input-head", "layer4", "full")
+DINOV3_TRAINING_MODES = ("head", "input-head", "last-block", "full")
+IMAGE_TRAINING_MODES = (*RESNET_TRAINING_MODES, "last-block")
 
 
 def resolve_image_training(image_training=None, fine_tune=None):

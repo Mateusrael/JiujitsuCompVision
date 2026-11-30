@@ -134,11 +134,23 @@ Mode `input-head` also trains `backbone.embeddings.patch_embeddings`, the existi
 `Conv2d(3, 768, kernel_size=16, stride=16)` projection, including its bias.
 This gives **598,282 trainable parameters**. Transformer blocks, normalization,
 CLS/register/mask tokens and all other backbone weights remain frozen.
-`train()` keeps the backbone in evaluation mode in both scopes, including its
-positional augmentation. Only `head` uses `no_grad()` for feature extraction;
-`input-head` retains the computation graph through the frozen transformer to
-reach the patch projection. This requires more activation memory and computation
-than head-only training. Dropout applies only before the head, defaults to zero,
+Mode `last-block` trains `backbone.layer[-1]` (block 12), `backbone.norm`, and
+the classifier. The patch projection, special tokens, and blocks 1–11 remain
+frozen. This mode supports a subsequent fine-tuning stage with `--init-from`
+while preserving the existing feature and checkpoint formats.
+
+Mode `full` enables gradients for the entire backbone and classifier. With
+unmasked classification inputs, the mask token is unused even though it is
+trainable. Full fine-tuning keeps the existing model and checkpoint structure.
+
+`train()` keeps the backbone in evaluation mode in all four scopes, including
+its positional augmentation. This does not disable gradients on trainable
+parameters. Only `head` uses `no_grad()` for feature extraction; `input-head`
+retains the computation graph through the frozen transformer to reach the patch
+projection. `last-block` builds the gradient graph from the trainable final block;
+`full` retains the graph through the entire backbone. Full fine-tuning requires
+more activation and optimizer memory than last-block training. Dropout applies
+only before the head, defaults to zero,
 and is disabled for validation/test. Other DINOv3 training scopes are unsupported.
 
 Input is the same `(B, 3, 224, 224)` letterboxed, ImageNet-normalized full frame

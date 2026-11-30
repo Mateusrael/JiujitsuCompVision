@@ -8,7 +8,9 @@ import torch.nn as nn
 from src.Modules.dinov3_config import (
     DINOV3_BACKBONE_CONFIG, DINOV3_TRANSFORMERS_VERSION, DINOV3_WEIGHTS_ID,
 )
-from src.Modules.image_training import resolve_image_training
+from src.Modules.image_training import (
+    DINOV3_TRAINING_MODES, RESNET_TRAINING_MODES, resolve_image_training,
+)
 from src.Modules.registry import IMAGE_MODEL_NAMES
 from src.Modules.pose_attention import (
     PoseAttentionClassifier, resolve_dropout_rates, validate_attention_parameters,
@@ -61,6 +63,8 @@ class ImageClassifier(nn.Module):
         super().__init__()
         _validate_dropout(dropout)
         self.image_training = resolve_image_training(image_training, fine_tune)
+        if self.image_training not in RESNET_TRAINING_MODES:
+            raise ValueError(f"ResNet image_training must be one of {RESNET_TRAINING_MODES}")
         from torchvision.models import ResNet18_Weights, resnet18
         self.backbone = resnet18(weights=ResNet18_Weights.DEFAULT if pretrained else None)
         self.backbone.fc = nn.Identity()
@@ -103,6 +107,8 @@ def architecture_config(model, num_classes=10, *, fine_tune=None, dropout=0.0,
                 "dropout": float(dropout)}
     if model == "image":
         mode = resolve_image_training(image_training, fine_tune)
+        if mode not in RESNET_TRAINING_MODES:
+            raise ValueError(f"ResNet image_training must be one of {RESNET_TRAINING_MODES}")
         config = {"type": "resnet18", "num_classes": num_classes,
                 "fine_tune": mode != "head", "image_size": 224,
                 "image_preprocessing": "letterbox_imagenet_v1",
@@ -113,8 +119,8 @@ def architecture_config(model, num_classes=10, *, fine_tune=None, dropout=0.0,
         return config
     if model == "image-dinov3":
         mode = resolve_image_training(image_training, fine_tune)
-        if mode not in ("head", "input-head"):
-            raise ValueError("image-dinov3 supports only head or input-head training")
+        if mode not in DINOV3_TRAINING_MODES:
+            raise ValueError(f"image-dinov3 supports only {DINOV3_TRAINING_MODES} training")
         if (isinstance(num_classes, bool) or not isinstance(num_classes, int)
                 or num_classes <= 0):
             raise ValueError("num_classes must be a positive integer")

@@ -352,7 +352,7 @@ these models extracts poses from images or models changes across video frames.
 | `pose-wide` | `102 → 512 → 128 → 32 → 10`, ReLU after all three hidden layers | All parameters, initialized randomly |
 | `pose-attention` | 34 joint tokens, four attention/MLP blocks, pooled features → 10 | All parameters, initialized randomly |
 | `image` | ImageNet-pretrained ResNet-18 with a replacement `512 → 10` classifier | `head` (default), `input-head`, `layer4` plus classifier, or `full` |
-| `image-dinov3` | DINOv3-pretrained ViT-B/16 CLS features → `768 → 10` classifier | `head` (default) or patch projection plus classifier with `input-head` |
+| `image-dinov3` | DINOv3-pretrained ViT-B/16 CLS features → `768 → 10` classifier | `head` (default), `input-head`, final transformer block and normalization plus classifier with `last-block`, or `full` |
 
 Horizontal mirroring and dropout are optional for all five models and are
 **disabled by default**:
@@ -447,9 +447,15 @@ token feeds optional dropout and a new `768 → 10` linear classifier.
 `--image-training head` (default) trains only the classifier's **7,690 parameters**.
 `--image-training input-head` also trains the existing 16 × 16 patch projection,
 for **598,282 trainable parameters**. Transformer blocks, normalization, and
-special tokens remain frozen. Both modes keep the backbone in evaluation mode
-to disable positional augmentation. DINOv3 does not support `layer4`, `full`,
-or the legacy `--fine-tune` alias.
+special tokens remain frozen in that mode.
+`--image-training last-block` trains the twelfth transformer block, final
+LayerNorm, and classifier. The patch projection, special tokens, and first eleven
+blocks stay frozen. `--image-training full` makes the entire backbone and
+classifier trainable, including the patch projection, transformer blocks, and
+normalization. All four modes keep the backbone in evaluation mode to disable
+positional augmentation; this does not disable gradients on trainable weights.
+DINOv3 does not support the ResNet-specific `layer4` mode. The legacy
+`--fine-tune` alias selects `full` for either image model.
 
 Input-head training must propagate gradients through the frozen intermediate
 layers to reach the input projection. It requires more computation and activation
@@ -597,8 +603,27 @@ scope and classifier dropout can change. Training hyperparameters use fresh-run
 defaults unless explicitly supplied. The pretrained-weight origin is inherited
 from the source and cannot be overridden. The run records the source checkpoint's
 path, epoch and SHA-256. The example's low learning rate is an experiment setting.
-For ResNet, subsequent stages can also select `layer4` or `full`; DINOv3 currently
-supports only `head` and `input-head`.
+For ResNet, subsequent stages can also select `layer4` or `full`. For DINOv3,
+use `last-block` to fine-tune the final transformer block and normalization along
+with the classifier:
+
+```bash
+.venv/bin/python -m src.Scripts.train \
+    --init-from trainings/dinov3-head/checkpoints/best.pt \
+    --run-dir trainings/dinov3-last-block \
+    --image-training last-block --epochs 3 --lr 5e-6 \
+    --batch-size 32 --weight-decay 0.0001 --dropout 0.15 \
+    --horizontal-flip-prob 0.5
+```
+
+The epoch budget belongs to the new stage: this example adds three epochs of
+fine-tuning. The source checkpoint's classifier weights are retained. Its
+optimizer is replaced with a fresh AdamW optimizer for the selected parameters.
+To compare full fine-tuning, repeat the stage from the same source checkpoint
+with `--image-training full` and a different `--run-dir`. Keep the learning rate,
+epoch budget, batch size, seed, augmentation, and dropout matched when comparing
+training scopes. Full fine-tuning needs more activation and optimizer memory,
+so allow additional free GPU memory when scheduling it.
 
 `--resume` continues an existing run with its optimizer and settings, and cannot
 be combined with `--init-from`. Resume from the last checkpoint and extend the
